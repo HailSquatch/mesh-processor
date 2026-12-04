@@ -1,6 +1,10 @@
 """
 StormDataPro Hail Maps — Backend v2.0.0
 ========================================
+v2.6.3 (2026-12-03): Supabase Storage calls now send the key in the
+"apikey" header (required for new sb_secret_ keys; old eyJ keys still work).
+Boot-time Supabase self-test and last-upload result are shown on /health.
+
 Complete rewrite. Design principles:
 
 1. STATELESS. We no longer accumulate 2-minute MESH snapshots ourselves.
@@ -67,7 +71,7 @@ except ImportError:      # missing dep must degrade contours, never kill the app
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("hailmaps")
 
-VERSION = "2.6.2"
+VERSION = "2.6.3"
 
 # ----------------------------------------------------------------------------
 # Configuration
@@ -404,19 +408,41 @@ def sb_enabled():
     return bool(SUPABASE_URL and SUPABASE_KEY)
 
 
+def _sb_headers(extra=None):
+    """New sb_secret_ keys go in the apikey header only (they are not JWTs).
+    Old eyJ service_role keys also need the Authorization header."""
+    h = {"apikey": SUPABASE_KEY}
+    if SUPABASE_KEY.startswith("eyJ"):
+        h["Authorization"] = f"Bearer {SUPABASE_KEY}"
+    if extra:
+        h.update(extra)
+    return h
+
+
+def _sb_note(kind, name, status, detail=""):
+    STATE[f"supabase_last_{kind}"] = {
+        "file": name, "status": status, "detail": detail[:200],
+        "at": datetime.now(timezone.utc).isoformat()}
+
+
 def sb_upload(name: str, data: bytes, content_type: str):
     if not sb_enabled():
         return
     try:
         r = requests.post(
             f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_BUCKET}/{name}",
-            headers={"Authorization": f"Bearer {SUPABASE_KEY}",
-                     "Content-Type": content_type, "x-upsert": "true"},
+            headers=_sb_headers({"Content-Type": content_type, "x-upsert": "true"}),
             data=data, timeout=60)
         if r.status_code >= 300:
             log.warning("Supabase upload %s -> %s %s", name, r.status_code, r.text[:200])
+            _sb_note("upload", name, r.status_code, r.text)
+            return False
+        _sb_note("upload", name, "ok")
+        return True
     except Exception as e:
         log.warning("Supabase upload %s failed: %s", name, e)
+        _sb_note("upload", name, "error", str(e))
+        return False
 
 
 def sb_download(name: str):
@@ -425,12 +451,34 @@ def sb_download(name: str):
     try:
         r = requests.get(
             f"{SUPABASE_URL}/storage/v1/object/{SUPABASE_BUCKET}/{name}",
-            headers={"Authorization": f"Bearer {SUPABASE_KEY}"}, timeout=60)
+            headers=_sb_headers(), timeout=60)
         if r.status_code == 200:
             return r.content
     except Exception as e:
         log.warning("Supabase download %s failed: %s", name, e)
     return None
+
+
+def sb_selftest():
+    """Boot check: write, read back and confirm a tiny file in the bucket.
+    Result shows on /health as supabase_check."""
+    if not sb_enabled():
+        STATE["supabase_check"] = "disabled (SUPABASE_URL / SUPABASE_SERVICE_KEY not set)"
+        return
+    name = "archive/_selftest.txt"
+    stamp = datetime.now(timezone.utc).isoformat().encode()
+    if not sb_upload(name, stamp, "text/plain"):
+        last = STATE.get("supabase_last_upload") or {}
+        STATE["supabase_check"] = f"FAILED upload: {last.get('status')} {last.get('detail', '')}"
+        log.error("Supabase self-test FAILED: %s", STATE["supabase_check"])
+        return
+    got = sb_download(name)
+    if got != stamp:
+        STATE["supabase_check"] = "FAILED read-back (upload worked, download did not match)"
+        log.error("Supabase self-test FAILED read-back")
+        return
+    STATE["supabase_check"] = "ok"
+    log.info("Supabase self-test ok (bucket %s)", SUPABASE_BUCKET)
 
 
 def restore_archive_file(fname: str) -> bool:
@@ -810,13 +858,15 @@ def _archive_suffixes(meta):
 def archive_today_state(grid_mm, geo, date_str, reports):
     meta = publish(grid_mm, geo, reports, "archived_day",
                    ARCHIVE_DIR, f"{date_str}_")
+    ok = tried = 0
     for suffix, ct in _archive_suffixes(meta):
         p = os.path.join(ARCHIVE_DIR, f"{date_str}_{suffix}")
         if os.path.exists(p):
+            tried += 1
             with open(p, "rb") as f:
-                sb_upload(f"archive/{date_str}_{suffix}", f.read(), ct)
-    log.info("archived %s: max %.2f\" in %d tiles",
-             date_str, meta.get("max_in", 0), len(meta.get("tiles", [])))
+                ok += bool(sb_upload(f"archive/{date_str}_{suffix}", f.read(), ct))
+    log.info("archived %s: max %.2f\" in %d tiles; Supabase %d/%d files uploaded",
+             date_str, meta.get("max_in", 0), len(meta.get("tiles", [])), ok, tried)
 
 
 def day_window_utc(day):
@@ -945,17 +995,23 @@ def backfill_date(target_date) -> bool:
     m = json.load(open(mp))
     m["backfilled"] = True
     _atomic_write(mp, json.dumps(m).encode())
+    ok = tried = 0
     for suffix, ct in _archive_suffixes(meta):
         p = os.path.join(ARCHIVE_DIR, f"{ds}_{suffix}")
         if os.path.exists(p):
+            tried += 1
             with open(p, "rb") as f:
-                sb_upload(f"archive/{ds}_{suffix}", f.read(), ct)
-    log.info("backfilled %s: max %.2f\" in %d tiles, %d reports",
-             ds, meta["max_in"], len(meta.get("tiles", [])), len(reports))
+                ok += bool(sb_upload(f"archive/{ds}_{suffix}", f.read(), ct))
+    log.info("backfilled %s: max %.2f\" in %d tiles, %d reports; Supabase %d/%d files uploaded",
+             ds, meta["max_in"], len(meta.get("tiles", [])), len(reports), ok, tried)
     return True
 
 
 def worker():
+    try:
+        sb_selftest()
+    except Exception as e:
+        STATE["supabase_check"] = f"FAILED: {e}"
     try:  # populate Yesterday before the first live cycle (fresh deploys)
         backfill_date(datetime.now(LOCAL_TZ).date() - timedelta(days=1))
     except Exception as e:
@@ -987,7 +1043,10 @@ def _startup():
 def health():
     return {"status": "ok" if STATE["last_error"] is None else "degraded",
             "version": VERSION, **STATE,
-            "supabase": sb_enabled(), "min_inch": MIN_INCH,
+            "supabase": sb_enabled(),
+            "supabase_check": STATE.get("supabase_check", "pending"),
+            "supabase_last_upload": STATE.get("supabase_last_upload"),
+            "min_inch": MIN_INCH,
             "regional_bias": REGIONAL_BIAS,
             "contours_available": HAS_SKIMAGE,
             "yesterday_ready": os.path.exists(os.path.join(
